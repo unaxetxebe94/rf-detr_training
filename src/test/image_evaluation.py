@@ -86,8 +86,12 @@ def predictions_by_source(coco, predictions_by_tile):
     return grouped
 
 
-def evaluate_images(coco, predictions_by_tile, test_dir, output_dir, iou_threshold=0.3):
-    predictions = reconstruct_predictions(coco, predictions_by_tile)
+def evaluate_images(coco, predictions_by_tile, test_dir, output_dir, iou_threshold=0.3,
+                    *, predictions_by_door=None):
+    predictions = (
+        reconstruct_predictions(coco, predictions_by_tile)
+        if predictions_by_door is None else predictions_by_door
+    )
     counts = dict.fromkeys(("TP", "FP", "FN", "TN"), 0)
     labels = {cat["id"]: cat["name"] for cat in coco["categories"]}
     all_predictions, ground_truth = [], {}

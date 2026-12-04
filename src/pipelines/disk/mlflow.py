@@ -47,8 +47,13 @@ _MLFLOW_CFG: MLFlowConfig | None = None
 
 
 def _server_is_healthy(uri: str, timeout: float = 3.0) -> bool:
+    # /health alone is not enough: other services (e.g. FastAPI apps) answer it too.
     try:
-        with urllib.request.urlopen(f"{uri.rstrip('/')}/health", timeout=timeout) as response:
+        base = uri.rstrip("/")
+        with urllib.request.urlopen(f"{base}/health", timeout=timeout) as response:
+            if response.status != 200:
+                return False
+        with urllib.request.urlopen(f"{base}/version", timeout=timeout) as response:
             return response.status == 200
     except Exception:
         return False

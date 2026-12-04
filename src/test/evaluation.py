@@ -7,12 +7,11 @@ from .categories import align_categories, align_door_categories, validate_checkp
 from .image_evaluation import (
     door_evaluation_unavailable,
     evaluate_images,
-    predictions_by_source,
-    reconstruct_predictions,
     source_ground_truth,
 )
 from .metrics import per_class_detection_metrics, presence_metrics
-from .predictions import DEFAULT_THRESHOLD, RAW_THRESHOLD, filter_predictions, predict_dataset
+from .overlap_inference import TILE_OVERLAP, predict_overlapping_dataset
+from .predictions import DEFAULT_THRESHOLD, RAW_THRESHOLD, filter_predictions
 from .reporting import log_artifacts_to_mlflow, log_results_to_mlflow, save_per_class_csv, save_results
 from .thresholds import select_thresholds
 from .tile_evaluation import evaluate_tiles, ground_truth_by_image
@@ -28,7 +27,8 @@ def _flatten(predictions_by_image):
     ]
 
 
-def class_level_metrics(coco, filtered_predictions, raw_predictions, category_names, doors: bool) -> dict:
+def class_level_metrics(coco, filtered_predictions, raw_predictions, category_names,
+                        filtered_doors=None, raw_doors=None) -> dict:
     """Defective-vs-normal (overall and per class) and per-class detection metrics per tile and per door."""
     tile_truth = ground_truth_by_image(coco)
     results = {
@@ -37,14 +37,13 @@ def class_level_metrics(coco, filtered_predictions, raw_predictions, category_na
             _flatten(filtered_predictions), tile_truth, category_names, IOU_THRESHOLD,
         ),
     }
-    if doors:
+    if filtered_doors is not None:
         door_truth = source_ground_truth(coco)
-        door_predictions = reconstruct_predictions(coco, filtered_predictions)
         results["image_presence"] = presence_metrics(
-            door_truth, door_predictions, category_names, predictions_by_source(coco, raw_predictions),
+            door_truth, filtered_doors, category_names, raw_doors,
         )
         results["image_detection_per_class"] = per_class_detection_metrics(
-            _flatten(door_predictions), door_truth, category_names, IOU_THRESHOLD,
+            _flatten(filtered_doors), door_truth, category_names, IOU_THRESHOLD,
         )
     return results
 
@@ -60,9 +59,9 @@ def _calibrate_thresholds(model, test_dir, valid_dir, training_categories):
     if not any(ground_truth.values()):
         raise ValueError("Validation needs ground-truth annotations to calibrate thresholds.")
     print(f"\nCalibrating thresholds on validation: {valid_dir}")
+    raw_predictions, _ = predict_overlapping_dataset(model, valid_dir, validation)
     return select_thresholds(
-        predict_dataset(model, valid_dir, validation), ground_truth,
-        category_names, iou_threshold=IOU_THRESHOLD,
+        raw_predictions, ground_truth, category_names, iou_threshold=IOU_THRESHOLD,
     )
 
 
@@ -76,9 +75,7 @@ def evaluate_dataset(model, test_dir: Path, output_dir: Path,
     test_dir, output_dir = Path(test_dir), Path(output_dir)
     coco = read_annotations(test_dir / "_annotations.coco.json")
     door_skip_reason = door_evaluation_unavailable(coco, test_dir)
-    if door_skip_reason is None:
-        reconstruct_predictions(coco, {})
-    else:
+    if door_skip_reason is not None:
         print(
             f"AVISO: {door_skip_reason} Se evaluaran solo los tiles. "
             "Una carpeta doors de ejecuciones anteriores no corresponde a este test."
@@ -107,7 +104,7 @@ def evaluate_dataset(model, test_dir: Path, output_dir: Path,
             "selected_strategy": "global",
         }
     print(f"\nEvaluating test with fixed {calibration['selected_strategy']} thresholds: {test_dir}")
-    raw_predictions = predict_dataset(
+    raw_predictions, raw_doors = predict_overlapping_dataset(
         model, test_dir, coco,
         raw_threshold=0.0 if global_threshold is not None else RAW_THRESHOLD,
     )
@@ -116,6 +113,7 @@ def evaluate_dataset(model, test_dir: Path, output_dir: Path,
         if calibration["selected_strategy"] == "global" else DEFAULT_THRESHOLD
     )
     filtered_predictions = filter_predictions(raw_predictions, thresholds, default_threshold)
+    filtered_doors = None
     results = evaluate_tiles(coco, filtered_predictions, test_dir, output_dir, IOU_THRESHOLD)
     results["category_id_to_name"] = {
         str(label): name for label, name in category_names.items()
@@ -126,14 +124,17 @@ def evaluate_dataset(model, test_dir: Path, output_dir: Path,
         for label, threshold in sorted(thresholds.items())
     }
     results["evaluation_scope"] = "tiles" if door_skip_reason else "tiles_and_doors"
+    results["inference"] = {"target_tile_overlap": TILE_OVERLAP, "fusion": "same_class_box_union"}
     if door_skip_reason is None:
+        filtered_doors = filter_predictions(raw_doors, thresholds, default_threshold)
         results["image_metrics"], results["image_detection_metrics"] = evaluate_images(
-            coco, filtered_predictions, test_dir, output_dir / "doors", IOU_THRESHOLD
+            coco, filtered_predictions, test_dir, output_dir / "doors", IOU_THRESHOLD,
+            predictions_by_door=filtered_doors,
         )
     else:
         results["door_evaluation_skip_reason"] = door_skip_reason
     results.update(class_level_metrics(
-        coco, filtered_predictions, raw_predictions, category_names, doors=door_skip_reason is None,
+        coco, filtered_predictions, raw_predictions, category_names, filtered_doors, raw_doors,
     ))
     log_results_to_mlflow(results)
     save_results(results, output_dir)

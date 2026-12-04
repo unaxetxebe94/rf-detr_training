@@ -23,6 +23,7 @@ from src.test.image_evaluation import (
 )
 from src.test.matching import match_predictions
 from src.test.metrics import binary_metrics, compute_map, detection_metrics
+from src.test.overlap_inference import predict_overlapping_dataset
 from src.test.run_test import (
     run_test as main,
 )
@@ -159,6 +160,48 @@ class ImageEvaluationTests(unittest.TestCase):
         self.assertEqual(detection["mAP@50"], 0.0)
         self.assertEqual(detection["mAR@50"], 0.0)
 
+    def test_overlap_inference_fuses_boundary_fragments_before_projecting_to_tiles(self):
+        coco = {
+            "categories": [{"id": 0, "name": "defect"}, {"id": 1, "name": "other"}],
+            "source_images": [{"id": "door"}],
+            "images": [
+                {"id": 1, "file_name": "left.png", "width": 10, "height": 10,
+                 "source_image_id": "door", "tile_origin": [3.5, 6], "tile_to_source_scale": 2},
+                {"id": 2, "file_name": "right.png", "width": 10, "height": 10,
+                 "source_image_id": "door", "tile_origin": [13.5, 6], "tile_to_source_scale": 2},
+            ],
+        }
+        for name, color in (("left.png", "red"), ("right.png", "blue")):
+            with Image.new("RGB", (10, 10), color) as tile:
+                tile.save(self.root / name)
+
+        def predict(image, threshold):
+            if isinstance(image, Image.Image):
+                self.assertEqual(image.size, (10, 10))
+                self.assertEqual(
+                    [image.getpixel((x, 0)) for x in range(10)],
+                    [(255, 0, 0)] * 2 + [(0, 0, 255)] * 8,
+                )
+                return SimpleNamespace(
+                    xyxy=[[0, 2, 5, 6], [0, 2, 5, 6]], class_id=[-1, 0], confidence=[0.8, 0.7],
+                )
+            if Path(image).name == "left.png":
+                return SimpleNamespace(xyxy=[[7, 2, 10, 6]], class_id=[-1], confidence=[0.9])
+            return SimpleNamespace(xyxy=[[7, 2, 9, 6]], class_id=[-1], confidence=[0.6])
+
+        model = SimpleNamespace(predict=Mock(side_effect=predict))
+        tiles, doors = predict_overlapping_dataset(model, self.root, coco)
+        self.assertEqual(model.predict.call_count, 3)
+        self.assertEqual(doors["door"], [
+            ([21, 16, 12, 8], 0, 0.9),
+            ([23, 16, 10, 8], 1, 0.7),
+            ([41, 16, 4, 8], 0, 0.6),
+        ])
+        self.assertEqual(tiles[1], [([7, 2, 3, 4], 0, 0.9), ([8, 2, 2, 4], 1, 0.7)])
+        self.assertEqual(tiles[2], [
+            ([0, 2, 3, 4], 0, 0.9), ([0, 2, 3, 4], 1, 0.7), ([7, 2, 2, 4], 0, 0.6),
+        ])
+
     def test_test_pipeline_uses_filtered_predictions_for_door_decisions(self):
         test_dir, output_dir = self.root / "test", self.root / "output"
         self.make_dataset(test_dir)
@@ -172,6 +215,8 @@ class ImageEvaluationTests(unittest.TestCase):
 
         def predict(path, threshold):
             self.assertEqual(threshold, 0.05)
+            if isinstance(path, Image.Image):
+                return SimpleNamespace(xyxy=[], class_id=[], confidence=[])
             if Path(path).parent == valid_dir:
                 preds = {
                     "door0_tile0.png": [([4, 4, 12, 12], -1, 0.9)],
@@ -195,7 +240,8 @@ class ImageEvaluationTests(unittest.TestCase):
         self.assertEqual(calibration["global_f1"], 1.0)
         self.assertEqual(calibration["global_threshold"], 0.45)
         self.assertEqual(
-            [Path(call.args[0]).parent for call in model.predict.call_args_list],
+            [Path(call.args[0]).parent for call in model.predict.call_args_list
+             if not isinstance(call.args[0], Image.Image)],
             [valid_dir] * 8 + [test_dir] * 8,
         )
         self.assertEqual(result["Total TP"], 1)
@@ -219,6 +265,8 @@ class ImageEvaluationTests(unittest.TestCase):
             write_annotations(directory / "_annotations.coco.json", coco)
 
         def predict(path, threshold):
+            if isinstance(path, Image.Image):
+                return SimpleNamespace(xyxy=[], class_id=[], confidence=[])
             preds = {
                 "door0_tile0.png": [([4, 4, 12, 12], -1, 0.2)],
                 "door2_tile0.png": [([4, 4, 12, 12], 0, 0.9)],
@@ -297,6 +345,8 @@ class ImageEvaluationTests(unittest.TestCase):
             with self.subTest(threshold=threshold):
                 def predict(path, threshold):
                     self.assertEqual(threshold, 0.0)
+                    if isinstance(path, Image.Image):
+                        return SimpleNamespace(xyxy=[], class_id=[], confidence=[])
                     self.assertEqual(Path(path).parent, test_dir)
                     return SimpleNamespace(
                         xyxy=np.array([[4, 4, 12, 12]]),
@@ -340,11 +390,11 @@ class ImageEvaluationTests(unittest.TestCase):
                     "src.test.run_test.get_data_config", return_value=data_config
                 ):
                     with patch("src.test.run_test.evaluate_dataset") as evaluate:
-                        default_weights = self.root / "latest.pth"
+                        default_weights = self.root / "checkpoint_best_total.pth"
                         default_weights.touch()
                         patch(
-                            "src.test.run_test.get_latest_model_weights",
-                            return_value=str(default_weights),
+                            "src.test.run_test.get_latest_training",
+                            return_value=str(self.root),
                         ).start()
                         for argv, expected in (([], None), (["--global-threshold", "0.35"], 0.35)):
                             self.assertEqual(main(argv), 0)
@@ -355,6 +405,10 @@ class ImageEvaluationTests(unittest.TestCase):
                             )
                         weights = self.root / "weights.pth"
                         weights.touch()
+                        self.assertEqual(evaluate.call_args.args[2], self.root / "test_output")
+                        corrected_output = self.root / "test_output_after_corection"
+                        self.assertEqual(main(["--output-dir", str(corrected_output)]), 0)
+                        self.assertEqual(evaluate.call_args.args[2], corrected_output)
                         snapshot = self.root / "training_categories.json"
                         write_annotations(snapshot, {"categories": []})
                         main(["--weights", str(weights)])
@@ -443,7 +497,7 @@ class ImageEvaluationTests(unittest.TestCase):
             write_annotations(directory / "_annotations.coco.json", coco)
 
         def predict(path, threshold):
-            positive = Path(path).name in ("door0_tile0.png", "door2_tile0.png")
+            positive = isinstance(path, str) and Path(path).name in ("door0_tile0.png", "door2_tile0.png")
             return SimpleNamespace(
                 xyxy=np.array([[4, 4, 12, 12]]),
                 class_id=np.array([2 if positive else 99]),
@@ -542,7 +596,7 @@ class ImageEvaluationTests(unittest.TestCase):
         disk_contents = [path.read_bytes() for path in paths]
 
         def predict(path, threshold):
-            positive = Path(path).name in ("door0_tile0.png", "door2_tile0.png")
+            positive = isinstance(path, str) and Path(path).name in ("door0_tile0.png", "door2_tile0.png")
             return SimpleNamespace(
                 xyxy=[[4, 4, 12, 12]] if positive else [],
                 class_id=[2] if positive else [], confidence=[0.9] if positive else [],
@@ -753,7 +807,7 @@ class ImageEvaluationTests(unittest.TestCase):
         })
 
         def predict(path, threshold):
-            positive = Path(path).name in ("door0_tile0.png", "door2_tile0.png")
+            positive = isinstance(path, str) and Path(path).name in ("door0_tile0.png", "door2_tile0.png")
             return SimpleNamespace(
                 xyxy=np.array([[4, 4, 12, 12]]) if positive else [],
                 class_id=[0] if positive else [], confidence=[0.9] if positive else [],

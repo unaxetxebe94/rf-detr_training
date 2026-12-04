@@ -239,6 +239,7 @@ La evaluación se organiza por responsabilidad; `run_test.py` solo interpreta lo
 | `evaluation.py` | Coordinación del dataset, calibración sobre `valid` y evaluación por tiles y puertas. |
 | `categories.py` | Alineación de categorías con entrenamiento y originales; validación del orden del checkpoint. |
 | `predictions.py` | Inferencia, conversión de cajas e IDs y filtrado por confianza. |
+| `overlap_inference.py` | Rejilla solapada, fusión por clase y proyección a tiles y puertas. |
 | `tile_evaluation.py` | Ground truth, métricas e imágenes anotadas por tile. |
 | `image_evaluation.py` | Disponibilidad de puertas completas, reconstrucción, NMS y evaluación por puerta. |
 | `reporting.py` | Registro de resultados en MLflow y escritura de `metrics.json`. |
@@ -249,6 +250,8 @@ Para evaluar con un modelo ya cargado, se puede importar `evaluate_dataset` de `
 Ejemplo: `python -m src.test --weights trainings\training\checkpoint_best_total.pth`.
 
 `--weights` carga exactamente ese checkpoint y busca `training_categories.json` en su mismo directorio. Sin este argumento se usa el entrenamiento más reciente con nombre de fecha. El pipeline integrado pasa directamente el checkpoint que acaba de entrenar, sin buscar otros entrenamientos.
+
+`--output-dir` permite guardar una reevaluación sin sobrescribir `test_output`.
 
 Para evaluar directamente con un umbral fijo para todas las clases: `python -m src.test --global-threshold 0.35`. Acepta valores entre 0 y 1, no lee `valid` ni busca umbrales optimos, y aplica el valor tanto a tiles como a puertas. Sin este argumento se mantiene la calibracion automatica descrita a continuacion.
 
@@ -262,7 +265,9 @@ Los nuevos entrenamientos guardan `training_categories.json` junto a los checkpo
 
 El matching de deteccion empareja primero por clase e IoU, con predicciones ordenadas por confianza. Solo despues identifica confusiones de clase entre las predicciones y anotaciones restantes. Una prediccion incorrecta no puede consumir una anotacion que tenga una coincidencia correcta; una confusion real sigue contando como FP y FN. Este criterio se comparte entre tiles, puertas y comparacion de umbrales.
 
-Se mantienen las métricas y carpetas por tile. En `test_output\metrics.json`, `image_metrics` añade TP/FP/FN/TN, precisión, recall, F1, accuracy y especificidad por puerta; `image_detection_metrics` añade las métricas de detección, incluidos mAP/mAR, sobre las cajas reconstruidas en la imagen completa. Los duplicados de tiles solapados se suprimen mediante NMS por clase con IoU 0.5.
+La inferencia en `valid` y `test` usa ventanas con un 20 % de solapamiento (algo mayor si hay que ajustar la última ventana al borde). Las detecciones de distintas ventanas se fusionan solo si son de la misma clase y coinciden espacialmente: IoU de al menos 0.5, o al menos la mitad de la caja menor si una toca el borde de su ventana. Se conserva la caja envolvente y la mayor confianza. Las cajas fusionadas se proyectan a los tiles originales para mantener sus anotaciones y carpetas, y también se usan para evaluar la puerta completa. Si la rejilla no se puede reconstruir a partir de los metadatos y tiles guardados, se usan las ventanas disponibles sin añadir solapamiento.
+
+En `test_output\metrics.json`, `image_metrics` añade TP/FP/FN/TN, precisión, recall, F1, accuracy y especificidad por puerta; `image_detection_metrics` añade las métricas de detección, incluidos mAP/mAR, sobre las cajas fusionadas en coordenadas de la imagen completa.
 
 Las imágenes completas anotadas, con GT y predicciones lado a lado, se guardan en `test_output\doors\TP`, `FP`, `FN` y `TN`. Esta clasificación es binaria: basta cualquier predicción que supere su umbral de confianza, sin exigir coincidencia de clase ni IoU con GT. Las métricas de detección sí evalúan clase y solapamiento; una clasificación incorrecta cuenta como FP y FN.
 

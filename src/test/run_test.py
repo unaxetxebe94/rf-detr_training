@@ -38,6 +38,10 @@ def _parse_args(argv):
         "--global-threshold", type=_confidence_threshold, default=None,
         help="Use this confidence threshold for all classes, skipping validation calibration.",
     )
+    parser.add_argument(
+        "--output-dir", type=Path,
+        help="Evaluation output directory; defaults to test_output in the latest training.",
+    )
     return parser.parse_args(argv)
 
 
@@ -65,7 +69,7 @@ def get_latest_training() -> str:
 
 def run_test(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
-    latest_training_path = Path(get_latest_training()) 
+    latest_training_path = Path(get_latest_training())
     try:
         weights = args.weights if args.weights is not None else latest_training_path / "checkpoint_best_total.pth"
         if not weights.is_file():
@@ -93,7 +97,7 @@ def run_test(argv: list[str] | None = None) -> int:
         log_dict_params({"test/dataset_dir": str(data_cfg.training_dataset_path.resolve())})
         evaluate_dataset(
             model, data_cfg.training_dataset_path / "test",
-            latest_training_path / "test_output",
+            args.output_dir if args.output_dir is not None else latest_training_path / "test_output",
             global_threshold=args.global_threshold,
             train_annotations=train_annotations,
             original_data_dirs=tuple(data_cfg.sources),
